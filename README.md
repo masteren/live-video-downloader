@@ -10,7 +10,7 @@ Automatically checks configured live/video URLs and downloads them to:
 
 ```bash
 cd /home/masteren/projects/live-video-downloader
-./install.sh
+bash ./install.sh
 ```
 
 ## Add streams
@@ -22,7 +22,7 @@ Supported URLs depend on `yt-dlp`, including many YouTube, Twitch, and other liv
 ## Run manually
 
 ```bash
-/home/masteren/projects/live-video-downloader/run_once.sh
+bash /home/masteren/projects/live-video-downloader/run_once.sh
 ```
 
 ## Check automatic timer
