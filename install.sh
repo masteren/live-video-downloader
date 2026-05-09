@@ -17,7 +17,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now live-video-downloader.timer
 systemctl --user enable --now live-video-dashboard.service
 
-mkdir -p "/media/masteren/Elements SE/直播下载/成品"
+mkdir -p "/media/masteren/Elements SE/直播下载/视频"
 
 echo "Installed. Edit $PROJECT_DIR/streams.txt, then the timer will check it automatically."
 echo "Run manually with: $PROJECT_DIR/run_once.sh"

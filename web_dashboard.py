@@ -125,7 +125,7 @@ def folder_summary() -> list[dict[str, object]]:
     if not DOWNLOAD_DIR.exists():
         return []
     folders = [path for path in DOWNLOAD_DIR.iterdir() if path.is_dir()]
-    folders.sort(key=lambda path: (path.name != "成品", path.name.lower()))
+    folders.sort(key=lambda path: (path.name != "视频", path.name.lower()))
     summaries = []
     for folder in folders:
         files = [path for path in folder.rglob("*") if path.is_file()]
@@ -502,7 +502,7 @@ HTML = """<!doctype html>
         setTimeout(refresh, 700);
       });
     });
-    refresh().then(() => openFolder('成品'));
+    refresh().then(() => openFolder('视频'));
     refreshLogs();
     setInterval(refresh, 3000);
     setInterval(refreshLogs, 15000);

@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 PROJECT_DIR = Path(__file__).resolve().parent
 STREAMS_FILE = PROJECT_DIR / "streams.txt"
 DEFAULT_OUTPUT_DIR = Path("/media/masteren/Elements SE/直播下载")
-CLEAN_OUTPUT_DIR = DEFAULT_OUTPUT_DIR / "成品"
+CLEAN_OUTPUT_DIR = DEFAULT_OUTPUT_DIR / "视频"
 ARCHIVE_FILE = PROJECT_DIR / "downloaded.txt"
 CLEAN_ARCHIVE_FILE = PROJECT_DIR / "cleaned-parts.txt"
 LOG_DIR = PROJECT_DIR / "logs"
@@ -82,7 +82,7 @@ def remember_cleaned(source: Path, clean_path: Path) -> None:
 
 
 def finalize_finished_parts(output_dir: Path, slug: str) -> None:
-    clean_dir = output_dir / "成品"
+    clean_dir = output_dir / "视频" / slug
     clean_dir.mkdir(parents=True, exist_ok=True)
     already_cleaned = cleaned_sources()
 
@@ -90,7 +90,7 @@ def finalize_finished_parts(output_dir: Path, slug: str) -> None:
         [
             path
             for path in output_dir.rglob("*.mp4.part")
-            if clean_dir not in path.parents and str(path) not in already_cleaned
+            if (output_dir / "视频") not in path.parents and str(path) not in already_cleaned
         ],
         key=lambda path: (path.stat().st_mtime, str(path)),
     )
