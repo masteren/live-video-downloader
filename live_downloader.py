@@ -25,6 +25,12 @@ SEGMENT_FINISHED = 124
 PART_TIME_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}) (?P<hour>\d{2})_(?P<minute>\d{2})")
 
 
+def is_bilibili_live_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    return host == "live.bilibili.com" or host.endswith(".live.bilibili.com")
+
+
 def read_streams(path: Path) -> list[str]:
     if not path.exists():
         raise FileNotFoundError(f"Missing stream list: {path}")
@@ -86,12 +92,15 @@ def finalize_finished_parts(output_dir: Path, slug: str) -> None:
     clean_dir.mkdir(parents=True, exist_ok=True)
     already_cleaned = cleaned_sources()
 
+    sources: list[Path] = []
+    for pattern in ("*.mp4.part", "*.fmp4.part", "*.fmp4"):
+        sources.extend(output_dir.rglob(pattern))
     sources = sorted(
-        [
+        {
             path
-            for path in output_dir.rglob("*.mp4.part")
+            for path in sources
             if (output_dir / "视频") not in path.parents and str(path) not in already_cleaned
-        ],
+        },
         key=lambda path: (path.stat().st_mtime, str(path)),
     )
     if not sources:
@@ -139,24 +148,35 @@ def build_command(
     )
 
     live_option = "--live-from-start" if live_from_start else "--no-live-from-start"
-    return [
+    command = [
         sys.executable,
         "-m",
         "yt_dlp",
         live_option,
-        "--wait-for-video",
-        str(wait_minutes),
-        "--no-overwrites",
-        "--download-archive",
-        str(ARCHIVE_FILE),
-        "--paths",
-        str(output_dir),
-        "--merge-output-format",
-        "mp4",
-        "--output",
-        output_template,
-        url,
     ]
+    if is_bilibili_live_url(url):
+        command.extend(["--compat-options", "allow-unsafe-ext"])
+    command.extend(
+        [
+            "--wait-for-video",
+            str(wait_minutes),
+            "--no-overwrites",
+        ]
+    )
+    if not is_bilibili_live_url(url):
+        command.extend(["--download-archive", str(ARCHIVE_FILE)])
+    command.extend(
+        [
+            "--paths",
+            str(output_dir),
+            "--merge-output-format",
+            "mp4",
+            "--output",
+            output_template,
+            url,
+        ]
+    )
+    return command
 
 
 def run_command(command: list[str], segment_seconds: int) -> int:

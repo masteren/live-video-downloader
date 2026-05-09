@@ -80,17 +80,22 @@ def validate_stream(url: str) -> dict[str, object]:
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return {"ok": False, "reason": "格式错误", "message": "链接需要以 http:// 或 https:// 开头"}
 
+    command = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--simulate",
+        "--skip-download",
+        "--no-wait-for-video",
+    ]
+    host = parsed.netloc.lower()
+    if host == "live.bilibili.com" or host.endswith(".live.bilibili.com"):
+        command.extend(["--compat-options", "allow-unsafe-ext"])
+    command.append(url)
+
     try:
         result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "yt_dlp",
-                "--simulate",
-                "--skip-download",
-                "--no-wait-for-video",
-                url,
-            ],
+            command,
             cwd=PROJECT_DIR,
             text=True,
             capture_output=True,
