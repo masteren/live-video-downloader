@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -144,14 +145,97 @@ def validate_stream(url: str) -> dict[str, object]:
     return {"ok": False, "reason": reason, "message": user_message, "detail": message[-500:]}
 
 
-def process_lines() -> list[str]:
+def format_elapsed(seconds: int) -> str:
+    if seconds < 60:
+        return f"{seconds} 秒"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {sec:02d} 秒"
+    hours, minute = divmod(minutes, 60)
+    return f"{hours} 小时 {minute:02d} 分"
+
+
+def stream_label(url: str | None) -> str:
+    if not url:
+        return "录制任务"
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path.strip("/")
+    if host == "live.bilibili.com" and path:
+        return f"Bilibili 直播间 {path.split('/')[0]}"
+    if host.endswith("twitch.tv") and path:
+        return f"Twitch {path.split('/')[0]}"
+    if path:
+        return f"{host} / {path[:48]}"
+    return host or "直播链接"
+
+
+def command_parts(command: str) -> list[str]:
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def first_url(parts: list[str]) -> str | None:
+    for part in parts:
+        if part.startswith(("http://", "https://")):
+            return part
+    return None
+
+
+def process_rows() -> list[dict[str, object]]:
     result = subprocess.run(
-        ["pgrep", "-af", "live_downloader.py|yt_dlp|ffmpeg"],
+        ["ps", "-eo", "pid=,etimes=,pcpu=,pmem=,args=", "ww"],
         text=True,
         capture_output=True,
         check=False,
     )
-    return [line for line in result.stdout.splitlines() if "pgrep -af" not in line]
+    rows: list[dict[str, object]] = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped or "ps -eo" in stripped:
+            continue
+        columns = stripped.split(None, 4)
+        if len(columns) < 5:
+            continue
+        pid, elapsed, cpu, mem, command = columns
+        if "live_downloader.py" not in command and "yt_dlp" not in command and "ffmpeg" not in command:
+            continue
+        if "web_dashboard.py" in command:
+            continue
+
+        parts = command_parts(command)
+        url = first_url(parts)
+        role = "录制器"
+        target = "调度录制任务"
+        detail = "分段、等待开播、整理文件"
+        if "yt_dlp" in command:
+            role = "下载器"
+            target = stream_label(url)
+            detail = "正在连接或下载直播流"
+        elif "ffmpeg" in command:
+            role = "封装器"
+            output = None
+            media_parts = [part for part in parts if part.startswith("file:") or "/直播下载/" in part]
+            if media_parts:
+                output = Path(media_parts[-1].removeprefix("file:")).name
+            target = stream_label(url) if url else "整理视频文件"
+            detail = f"写入 {output}" if output else "正在生成 MP4"
+
+        rows.append(
+            {
+                "pid": int(pid),
+                "role": role,
+                "target": target,
+                "detail": detail,
+                "elapsed": format_elapsed(int(float(elapsed))),
+                "cpu": float(cpu),
+                "memory": float(mem),
+            }
+        )
+    rows.sort(key=lambda row: (str(row["role"]) != "录制器", int(row["pid"])))
+    return rows
 
 
 def format_mtime(path: Path) -> str:
@@ -293,7 +377,7 @@ def status_payload() -> dict[str, object]:
         "timer": service_state("live-video-downloader.timer"),
         "web": service_state("live-video-dashboard.service"),
         "streams": configured_streams(),
-        "processes": process_lines(),
+        "processes": process_rows(),
         "folders": folder_summary(),
         "network": network_speed(),
         "load": load_info(),
@@ -358,6 +442,13 @@ HTML = """<!doctype html>
     th { color: var(--muted); font-weight: 700; }
     code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
     pre { margin: 0; max-height: 360px; overflow: auto; background: #111821; color: #dce6f0; border-radius: 6px; padding: 10px; white-space: pre-wrap; }
+    .process-list { display: grid; gap: 8px; }
+    .process-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #fbfcfe; }
+    .process-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+    .process-title { font-weight: 750; overflow-wrap: anywhere; }
+    .badge { flex: 0 0 auto; border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; font-size: 12px; font-weight: 700; color: var(--blue); background: var(--soft); }
+    .metrics { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; }
+    .empty { color: var(--muted); padding: 12px 0; }
     .folders { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
     .folder { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 12px; cursor: pointer; }
     .folder strong { display: block; margin-bottom: 6px; }
@@ -457,7 +548,7 @@ HTML = """<!doctype html>
       document.getElementById('load').textContent = data.load.load.map(v => v.toFixed(2)).join(' / ');
       document.getElementById('memory').textContent = `${fmtBytes(data.load.memory_used)} / ${fmtBytes(data.load.memory_total)}`;
       document.getElementById('disk').textContent = `磁盘可用 ${fmtBytes(data.load.disk_free)}，已用 ${fmtBytes(data.load.disk_used)}`;
-      document.getElementById('processes').innerHTML = data.processes.length ? data.processes.map(p => `<code>${escapeHtml(p)}</code>`).join('<br>') : '没有录制进程';
+      renderProcesses(data.processes);
       renderStreams(data.streams);
       renderFolders(data.folders);
     }
@@ -484,6 +575,28 @@ HTML = """<!doctype html>
           <div class="sub">${folder.mtime}</div>
         </div>
       `).join('');
+    }
+    function renderProcesses(processes) {
+      const el = document.getElementById('processes');
+      if (!processes.length) {
+        el.innerHTML = '<div class="empty">没有录制进程</div>';
+        return;
+      }
+      el.innerHTML = `<div class="process-list">${processes.map(process => `
+        <div class="process-card">
+          <div class="process-head">
+            <div class="process-title">${escapeHtml(process.target)}</div>
+            <span class="badge">${escapeHtml(process.role)}</span>
+          </div>
+          <div class="sub">${escapeHtml(process.detail)}</div>
+          <div class="metrics">
+            <span>PID ${process.pid}</span>
+            <span>运行 ${escapeHtml(process.elapsed)}</span>
+            <span>CPU ${Number(process.cpu).toFixed(1)}%</span>
+            <span>内存 ${Number(process.memory).toFixed(1)}%</span>
+          </div>
+        </div>
+      `).join('')}</div>`;
     }
     async function openFolder(encodedFolder) {
       currentFolder = decodeURIComponent(encodedFolder || '');
