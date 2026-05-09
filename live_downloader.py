@@ -42,6 +42,7 @@ BILIBILI_FORMAT_PRIORITY = [
     ("http_hls", "ts", "hevc"),
     ("http_hls", "fmp4", "hevc"),
 ]
+BILIBILI_ERRORS = (RuntimeError, TimeoutError, urllib.error.URLError)
 
 
 def is_bilibili_live_url(url: str) -> bool:
@@ -52,8 +53,13 @@ def is_bilibili_live_url(url: str) -> bool:
 
 def http_json(url: str) -> dict[str, object]:
     request = urllib.request.Request(url, headers=BILIBILI_API_HEADERS)
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Bilibili API request failed: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Bilibili API returned invalid JSON") from exc
 
 
 def bilibili_room_id(url: str) -> int:
@@ -168,7 +174,7 @@ def choose_bilibili_stream(room_id: int) -> tuple[str, str]:
                 current_qn = codec.get("current_qn") or quality
                 desc = f"{format_name}/{codec_name}/qn{current_qn}"
                 return stream_url, desc
-        except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+        except BILIBILI_ERRORS as exc:
             last_error = exc
     raise RuntimeError(f"No usable Bilibili stream found: {last_error}")
 
@@ -402,15 +408,16 @@ def record_bilibili_stream(url: str, output_dir: Path, wait_minutes: int, segmen
                 time.sleep(5)
                 continue
             return result
-        except RuntimeError as exc:
+        except BILIBILI_ERRORS as exc:
             message = str(exc)
             if "not currently live" in message and recorded_any:
                 print("Bilibili live ended.", flush=True)
                 return 0
-            if "not currently live" not in message or time.monotonic() >= deadline:
+            retryable = "not currently live" in message or "API request failed" in message
+            if not retryable or time.monotonic() >= deadline:
                 print(message, file=sys.stderr)
                 return 1
-            print(f"Bilibili room is not live; waiting 30 seconds: {url}", flush=True)
+            print(f"{message}; waiting 30 seconds: {url}", flush=True)
             time.sleep(30)
 
 
@@ -462,7 +469,7 @@ def run_once(
         result = record_stream(url, output_dir, wait_minutes, segment_seconds)
         if result != 0:
             failures += 1
-            print(f"yt-dlp exited with {result}: {url}", file=sys.stderr)
+            print(f"recording exited with {result}: {url}", file=sys.stderr)
 
     return 1 if failures else 0
 

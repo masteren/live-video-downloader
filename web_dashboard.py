@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +33,7 @@ HOST = "0.0.0.0"
 PORT = 8080
 
 NETWORK_SNAPSHOT: dict[str, tuple[float, int, int]] = {}
+BILIBILI_ERRORS = (RuntimeError, TimeoutError, urllib.error.URLError)
 
 
 def run_text(command: list[str], timeout: int = 10) -> str:
@@ -103,7 +106,7 @@ def validate_stream(url: str) -> dict[str, object]:
                     f"可用流 {stream_desc}"
                 ),
             }
-        except RuntimeError as exc:
+        except BILIBILI_ERRORS as exc:
             message = str(exc)
             if "numeric room id" in message:
                 return {"ok": False, "reason": "格式错误", "message": "B站链接里没有数字直播间号"}
@@ -113,6 +116,8 @@ def validate_stream(url: str) -> dict[str, object]:
                 return {"ok": False, "reason": "需要权限", "message": "这个 B站直播间可能需要权限或被加密"}
             if "No usable Bilibili stream" in message:
                 return {"ok": False, "reason": "无可用流", "message": "B站返回了直播状态，但没有可录制的视频流"}
+            if "API request failed" in message:
+                return {"ok": False, "reason": "网络问题", "message": "连接 B站 API 失败，稍后再试"}
             return {"ok": False, "reason": "检测失败", "message": message[-300:]}
 
     command = [
@@ -218,6 +223,33 @@ def first_url(parts: list[str]) -> str | None:
     return None
 
 
+def bilibili_target_from_output(parts: list[str]) -> str | None:
+    for part in reversed(parts):
+        if "/直播下载/" not in part:
+            continue
+        path = Path(part.removeprefix("file:"))
+        match = re.search(r"_bilibili_(\d+)\.mp4$", path.name)
+        if match:
+            return f"Bilibili 直播间 {match.group(1)}"
+    return None
+
+
+def output_path_from_command(command: str) -> Path | None:
+    match = re.search(r"(?:file:)?(/media/.*?\.(?:mp4|mkv|ts|flv|fmp4)(?:\.part)?)", command)
+    if not match:
+        return None
+    return Path(match.group(1).removeprefix("file:"))
+
+
+def target_from_output_path(path: Path) -> str:
+    match = re.search(r"_bilibili_(\d+)\.mp4$", path.name)
+    if match:
+        return f"Bilibili 直播间 {match.group(1)}"
+    if path.parent.name:
+        return path.parent.name
+    return "整理视频文件"
+
+
 def process_rows() -> list[dict[str, object]]:
     result = subprocess.run(
         ["ps", "-eo", "pid=,etimes=,pcpu=,pmem=,args=", "ww"],
@@ -250,12 +282,13 @@ def process_rows() -> list[dict[str, object]]:
             detail = "正在连接或下载直播流"
         elif "ffmpeg" in command:
             role = "封装器"
-            output = None
-            media_parts = [part for part in parts if part.startswith("file:") or "/直播下载/" in part]
-            if media_parts:
-                output = Path(media_parts[-1].removeprefix("file:")).name
-            target = stream_label(url) if url else "整理视频文件"
-            detail = f"写入 {output}" if output else "正在生成 MP4"
+            output_path = output_path_from_command(command)
+            if output_path:
+                target = target_from_output_path(output_path)
+                detail = f"写入 {output_path.name}"
+            else:
+                target = bilibili_target_from_output(parts) or "整理视频文件"
+                detail = "正在生成 MP4"
 
         rows.append(
             {
