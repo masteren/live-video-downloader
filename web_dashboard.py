@@ -7,11 +7,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -23,8 +24,14 @@ PORT = 8080
 NETWORK_SNAPSHOT: dict[str, tuple[float, int, int]] = {}
 
 
-def run_text(command: list[str]) -> str:
-    result = subprocess.run(command, text=True, capture_output=True, check=False)
+def run_text(command: list[str], timeout: int = 10) -> str:
+    result = subprocess.run(
+        command,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
     return result.stdout.strip() or result.stderr.strip()
 
 
@@ -44,6 +51,62 @@ def configured_streams() -> list[str]:
     return streams
 
 
+def write_streams(streams: list[str]) -> None:
+    unique_streams = []
+    for stream in streams:
+        cleaned = stream.strip()
+        if cleaned and cleaned not in unique_streams:
+            unique_streams.append(cleaned)
+    body = [
+        "# Put one live/video/channel URL per line.",
+        "# Lines starting with # are ignored.",
+        "#",
+        "# Examples:",
+        "# https://www.youtube.com/watch?v=LIVE_VIDEO_ID",
+        "# https://www.youtube.com/@CHANNEL_NAME/live",
+        "",
+        *unique_streams,
+        "",
+    ]
+    STREAMS_FILE.write_text("\n".join(body), encoding="utf-8")
+
+
+def validate_stream(url: str) -> dict[str, object]:
+    url = url.strip()
+    if not url:
+        return {"ok": False, "message": "URL is empty"}
+
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                "--simulate",
+                "--skip-download",
+                "--no-wait-for-video",
+                url,
+            ],
+            cwd=PROJECT_DIR,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=25,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "message": "Validation timed out"}
+
+    combined = "\n".join([result.stdout.strip(), result.stderr.strip()]).strip()
+    output = combined.splitlines()
+    important = [
+        line
+        for line in output
+        if "ERROR:" in line or "WARNING:" in line or "not currently live" in line
+    ]
+    message = (important or output or ["OK"])[-1]
+    return {"ok": result.returncode == 0, "message": message[-500:]}
+
+
 def process_lines() -> list[str]:
     result = subprocess.run(
         ["pgrep", "-af", "live_downloader.py|yt_dlp|ffmpeg"],
@@ -54,26 +117,61 @@ def process_lines() -> list[str]:
     return [line for line in result.stdout.splitlines() if "pgrep -af" not in line]
 
 
-def latest_files() -> list[dict[str, object]]:
+def format_mtime(path: Path) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))
+
+
+def folder_summary() -> list[dict[str, object]]:
     if not DOWNLOAD_DIR.exists():
         return []
-    files = sorted(
-        [path for path in DOWNLOAD_DIR.rglob("*") if path.is_file()],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )[:12]
-    items = []
-    for path in files:
-        stat = path.stat()
-        items.append(
+    folders = [path for path in DOWNLOAD_DIR.iterdir() if path.is_dir()]
+    folders.sort(key=lambda path: (path.name != "成品", path.name.lower()))
+    summaries = []
+    for folder in folders:
+        files = [path for path in folder.rglob("*") if path.is_file()]
+        size = sum(path.stat().st_size for path in files)
+        mtime = max((path.stat().st_mtime for path in files), default=folder.stat().st_mtime)
+        summaries.append(
             {
-                "name": path.name,
-                "folder": str(path.parent.relative_to(DOWNLOAD_DIR)),
-                "size": stat.st_size,
-                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
+                "name": folder.name,
+                "file_count": len(files),
+                "size": size,
+                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
             }
         )
-    return items
+    return summaries
+
+
+def safe_folder(folder: str) -> Path:
+    target = (DOWNLOAD_DIR / folder).resolve()
+    root = DOWNLOAD_DIR.resolve()
+    if target != root and root not in target.parents:
+        raise ValueError("invalid folder")
+    return target
+
+
+def list_folder(folder: str) -> dict[str, object]:
+    target = safe_folder(folder)
+    if not target.exists() or not target.is_dir():
+        return {"folder": folder, "dirs": [], "files": []}
+
+    dirs = []
+    files = []
+    for path in sorted(target.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
+        stat = path.stat()
+        item = {
+            "name": path.name,
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
+        }
+        if path.is_dir():
+            rel = str(path.relative_to(DOWNLOAD_DIR))
+            item["folder"] = rel
+            item["file_count"] = len([child for child in path.rglob("*") if child.is_file()])
+            dirs.append(item)
+        else:
+            item["size"] = stat.st_size
+            files.append(item)
+    return {"folder": folder, "dirs": dirs, "files": files}
 
 
 def network_speed() -> list[dict[str, object]]:
@@ -125,6 +223,33 @@ def load_info() -> dict[str, object]:
     }
 
 
+def journal_logs() -> list[str]:
+    output = run_text(
+        [
+            "journalctl",
+            "--user",
+            "-u",
+            "live-video-downloader.service",
+            "-u",
+            "live-video-dashboard.service",
+            "-n",
+            "180",
+            "--no-pager",
+            "--output",
+            "short-iso",
+        ],
+        timeout=10,
+    )
+    if not output or output.strip() == "-- No entries --" or "No journal files were found" in output:
+        output = "\n\n".join(
+            [
+                run_text(["systemctl", "--user", "status", "live-video-downloader.service", "--no-pager"]),
+                run_text(["systemctl", "--user", "status", "live-video-dashboard.service", "--no-pager"]),
+            ]
+        )
+    return output.splitlines()[-180:] if output else []
+
+
 def status_payload() -> dict[str, object]:
     return {
         "recorder": service_state("live-video-downloader.service"),
@@ -132,7 +257,7 @@ def status_payload() -> dict[str, object]:
         "web": service_state("live-video-dashboard.service"),
         "streams": configured_streams(),
         "processes": process_lines(),
-        "files": latest_files(),
+        "folders": folder_summary(),
         "network": network_speed(),
         "load": load_info(),
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -168,14 +293,15 @@ HTML = """<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Live Downloader</title>
   <style>
-    :root { color-scheme: light; --bg: #f6f7f9; --panel: #fff; --text: #1d232b; --muted: #64707d; --line: #d9dee5; --good: #127a4d; --warn: #a15d00; --bad: #a32929; --blue: #1f5fbf; }
+    :root { color-scheme: light; --bg: #f6f7f9; --panel: #fff; --text: #1d232b; --muted: #64707d; --line: #d9dee5; --good: #127a4d; --bad: #a32929; --blue: #1f5fbf; --soft: #eef3fb; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
     header { padding: 18px 22px; border-bottom: 1px solid var(--line); background: #fff; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     h1 { margin: 0; font-size: 22px; font-weight: 700; }
-    main { padding: 18px; max-width: 1180px; margin: 0 auto; }
+    main { padding: 18px; max-width: 1240px; margin: 0 auto; }
     .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
     .wide { grid-column: span 2; }
+    .full { grid-column: 1 / -1; }
     section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
     h2 { margin: 0 0 10px; font-size: 15px; }
     .value { font-size: 26px; font-weight: 700; line-height: 1.1; }
@@ -184,14 +310,23 @@ HTML = """<!doctype html>
     .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
     .active .dot, .activating .dot { background: var(--good); }
     .inactive .dot, .failed .dot { background: var(--bad); }
-    .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+    .controls, .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     button { border: 1px solid var(--line); background: #fff; color: var(--text); border-radius: 6px; min-height: 34px; padding: 0 12px; font-weight: 650; cursor: pointer; }
     button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
     button.danger { border-color: #d8a0a0; color: var(--bad); }
+    input { min-height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 10px; font: inherit; }
+    input.url { flex: 1 1 360px; min-width: 220px; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
     th { color: var(--muted); font-weight: 700; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+    pre { margin: 0; max-height: 360px; overflow: auto; background: #111821; color: #dce6f0; border-radius: 6px; padding: 10px; white-space: pre-wrap; }
+    .folders { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .folder { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 12px; cursor: pointer; }
+    .folder strong { display: block; margin-bottom: 6px; }
+    .message { min-height: 20px; color: var(--muted); }
+    .ok { color: var(--good); }
+    .no { color: var(--bad); }
     @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } .wide { grid-column: auto; } header { align-items: flex-start; flex-direction: column; } }
   </style>
 </head>
@@ -214,13 +349,46 @@ HTML = """<!doctype html>
       <section><h2>自动检查</h2><div id="timer" class="status"><span class="dot"></span><span>-</span></div><div class="sub">systemd timer</div></section>
       <section><h2>下载速度</h2><div class="value" id="rx">-</div><div class="sub" id="tx">上传 -</div></section>
       <section><h2>系统负载</h2><div class="value" id="load">-</div><div class="sub">1 / 5 / 15 分钟</div></section>
-      <section class="wide"><h2>配置链接</h2><div id="streams" class="sub">-</div></section>
       <section class="wide"><h2>资源</h2><div class="value" id="memory">-</div><div class="sub" id="disk">-</div></section>
       <section class="wide"><h2>录制进程</h2><div id="processes" class="sub">-</div></section>
-      <section class="wide"><h2>最近文件</h2><table><thead><tr><th>时间</th><th>大小</th><th>位置</th></tr></thead><tbody id="files"></tbody></table></section>
+
+      <section class="full">
+        <h2>配置链接</h2>
+        <div class="row">
+          <input class="url" id="new-stream" placeholder="https://www.twitch.tv/channel">
+          <button id="validate-new">检测</button>
+          <button class="primary" id="add-stream">添加</button>
+        </div>
+        <div class="message" id="stream-message"></div>
+        <table>
+          <thead><tr><th>链接</th><th>检测结果</th><th>操作</th></tr></thead>
+          <tbody id="streams"></tbody>
+        </table>
+      </section>
+
+      <section class="full">
+        <h2>文件夹</h2>
+        <div class="folders" id="folders"></div>
+      </section>
+
+      <section class="full">
+        <h2 id="folder-title">文件</h2>
+        <table>
+          <thead><tr><th>名称</th><th>大小/数量</th><th>更新时间</th></tr></thead>
+          <tbody id="folder-files"></tbody>
+        </table>
+      </section>
+
+      <section class="full">
+        <h2>日志</h2>
+        <div class="controls"><button id="refresh-logs">刷新日志</button></div>
+        <pre id="logs">加载中</pre>
+      </section>
     </div>
   </main>
   <script>
+    let currentFolder = '';
+    let streamValidation = {};
     const fmtBytes = (n) => {
       if (n == null) return '-';
       const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -229,34 +397,115 @@ HTML = """<!doctype html>
       return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
     };
     const fmtMbps = (n) => n == null ? '采样中' : `${n.toFixed(2)} Mbps`;
+    const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     function setStatus(id, value) {
       const el = document.getElementById(id);
       el.className = `status ${value}`;
       el.querySelector('span:last-child').textContent = value;
     }
+    async function api(path, options = {}) {
+      const response = await fetch(path, {cache: 'no-store', ...options});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || 'request failed');
+      return data;
+    }
     async function refresh() {
-      const data = await fetch('/api/status', {cache: 'no-store'}).then(r => r.json());
+      const data = await api('/api/status');
       document.getElementById('updated').textContent = `更新时间 ${data.time}`;
       setStatus('recorder', data.recorder);
       setStatus('timer', data.timer);
-      const net = data.network[0] || {};
+      const net = data.network.find(n => n.name === 'eth0') || data.network[0] || {};
       document.getElementById('rx').textContent = fmtMbps(net.rx_mbps);
       document.getElementById('tx').textContent = `上传 ${fmtMbps(net.tx_mbps)} · ${net.name || '-'}`;
       document.getElementById('load').textContent = data.load.load.map(v => v.toFixed(2)).join(' / ');
       document.getElementById('memory').textContent = `${fmtBytes(data.load.memory_used)} / ${fmtBytes(data.load.memory_total)}`;
       document.getElementById('disk').textContent = `磁盘可用 ${fmtBytes(data.load.disk_free)}，已用 ${fmtBytes(data.load.disk_used)}`;
-      document.getElementById('streams').innerHTML = data.streams.length ? data.streams.map(s => `<code>${s}</code>`).join('<br>') : '-';
-      document.getElementById('processes').innerHTML = data.processes.length ? data.processes.map(p => `<code>${p}</code>`).join('<br>') : '没有录制进程';
-      document.getElementById('files').innerHTML = data.files.map(f => `<tr><td>${f.mtime}</td><td>${fmtBytes(f.size)}</td><td><code>${f.folder}/${f.name}</code></td></tr>`).join('');
+      document.getElementById('processes').innerHTML = data.processes.length ? data.processes.map(p => `<code>${escapeHtml(p)}</code>`).join('<br>') : '没有录制进程';
+      renderStreams(data.streams);
+      renderFolders(data.folders);
     }
+    function renderStreams(streams) {
+      document.getElementById('streams').innerHTML = streams.map((url, index) => {
+        const result = streamValidation[url];
+        const resultHtml = result ? `<span class="${result.ok ? 'ok' : 'no'}">${result.ok ? '可用' : '不可用'}</span><div class="sub">${escapeHtml(result.message)}</div>` : '<span class="sub">未检测</span>';
+        return `<tr>
+          <td><input class="url" id="stream-${index}" value="${escapeHtml(url)}"></td>
+          <td>${resultHtml}</td>
+          <td class="controls">
+            <button onclick="validateExisting(${index})">检测</button>
+            <button onclick="saveStream(${index})">保存</button>
+            <button class="danger" onclick="removeStream(${index})">删除</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+    function renderFolders(folders) {
+      document.getElementById('folders').innerHTML = folders.map(folder => `
+        <div class="folder" onclick="openFolder('${encodeURIComponent(folder.name)}')">
+          <strong>${escapeHtml(folder.name)}</strong>
+          <div class="sub">${folder.file_count} 个文件 · ${fmtBytes(folder.size)}</div>
+          <div class="sub">${folder.mtime}</div>
+        </div>
+      `).join('');
+    }
+    async function openFolder(encodedFolder) {
+      currentFolder = decodeURIComponent(encodedFolder || '');
+      const data = await api(`/api/files?folder=${encodeURIComponent(currentFolder)}`);
+      document.getElementById('folder-title').textContent = currentFolder ? `文件 · ${currentFolder}` : '文件';
+      const rows = [
+        ...data.dirs.map(dir => `<tr onclick="openFolder('${encodeURIComponent(dir.folder)}')" style="cursor:pointer"><td>[文件夹] ${escapeHtml(dir.name)}</td><td>${dir.file_count} 个文件</td><td>${dir.mtime}</td></tr>`),
+        ...data.files.map(file => `<tr><td>${escapeHtml(file.name)}</td><td>${fmtBytes(file.size)}</td><td>${file.mtime}</td></tr>`)
+      ];
+      document.getElementById('folder-files').innerHTML = rows.join('') || '<tr><td colspan="3" class="sub">空文件夹</td></tr>';
+    }
+    async function refreshLogs() {
+      const data = await api('/api/logs');
+      document.getElementById('logs').textContent = data.logs.join('\\n') || '暂无日志';
+    }
+    async function validateUrl(url) {
+      document.getElementById('stream-message').textContent = '检测中...';
+      const result = await api('/api/validate', {method: 'POST', body: JSON.stringify({url})});
+      document.getElementById('stream-message').textContent = result.ok ? '检测结果：可用' : '检测结果：不可用';
+      document.getElementById('stream-message').className = `message ${result.ok ? 'ok' : 'no'}`;
+      streamValidation[url] = result;
+      await refresh();
+      return result;
+    }
+    async function validateExisting(index) {
+      const url = document.getElementById(`stream-${index}`).value.trim();
+      await validateUrl(url);
+    }
+    async function saveStream(index) {
+      const url = document.getElementById(`stream-${index}`).value.trim();
+      await api('/api/streams', {method: 'POST', body: JSON.stringify({action: 'update', index, url})});
+      await validateUrl(url);
+    }
+    async function removeStream(index) {
+      await api('/api/streams', {method: 'POST', body: JSON.stringify({action: 'remove', index})});
+      await refresh();
+    }
+    document.getElementById('validate-new').addEventListener('click', async () => {
+      await validateUrl(document.getElementById('new-stream').value.trim());
+    });
+    document.getElementById('add-stream').addEventListener('click', async () => {
+      const url = document.getElementById('new-stream').value.trim();
+      const result = await validateUrl(url);
+      await api('/api/streams', {method: 'POST', body: JSON.stringify({action: 'add', url})});
+      document.getElementById('new-stream').value = '';
+      document.getElementById('stream-message').textContent = result.ok ? '已添加，检测结果：可用' : `已添加，检测结果：不可用（${result.message}）`;
+      await refresh();
+    });
+    document.getElementById('refresh-logs').addEventListener('click', refreshLogs);
     document.querySelectorAll('button[data-action]').forEach(btn => {
       btn.addEventListener('click', async () => {
-        await fetch(`/api/${btn.dataset.action}`, {method: 'POST'});
+        await api(`/api/${btn.dataset.action}`, {method: 'POST'});
         setTimeout(refresh, 700);
       });
     });
-    refresh();
+    refresh().then(() => openFolder('成品'));
+    refreshLogs();
     setInterval(refresh, 3000);
+    setInterval(refreshLogs, 15000);
   </script>
 </body>
 </html>
@@ -267,6 +516,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return
 
+    def read_json(self) -> dict[str, object]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
     def send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -276,8 +531,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
-        if path == "/":
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
             body = HTML.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -285,15 +540,57 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path == "/api/status":
+        if parsed.path == "/api/status":
             self.send_json(status_payload())
+            return
+        if parsed.path == "/api/files":
+            folder = parse_qs(parsed.query).get("folder", [""])[0]
+            try:
+                self.send_json(list_folder(folder))
+            except ValueError:
+                self.send_json({"message": "invalid folder"}, HTTPStatus.BAD_REQUEST)
+            return
+        if parsed.path == "/api/logs":
+            self.send_json({"logs": journal_logs()})
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        path = urlparse(self.path).path
-        if path.startswith("/api/"):
-            status, message = control(path.removeprefix("/api/"))
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/streams":
+            payload = self.read_json()
+            streams = configured_streams()
+            action = str(payload.get("action", ""))
+            if action == "add":
+                url = str(payload.get("url", "")).strip()
+                if not url:
+                    self.send_json({"message": "empty URL"}, HTTPStatus.BAD_REQUEST)
+                    return
+                streams.append(url)
+            elif action == "update":
+                index = int(payload.get("index", -1))
+                if index < 0 or index >= len(streams):
+                    self.send_json({"message": "invalid index"}, HTTPStatus.BAD_REQUEST)
+                    return
+                streams[index] = str(payload.get("url", "")).strip()
+            elif action == "remove":
+                index = int(payload.get("index", -1))
+                if index < 0 or index >= len(streams):
+                    self.send_json({"message": "invalid index"}, HTTPStatus.BAD_REQUEST)
+                    return
+                streams.pop(index)
+            else:
+                self.send_json({"message": "unknown action"}, HTTPStatus.BAD_REQUEST)
+                return
+            write_streams(streams)
+            self.send_json({"streams": configured_streams()})
+            return
+        if parsed.path == "/api/validate":
+            payload = self.read_json()
+            self.send_json(validate_stream(str(payload.get("url", ""))))
+            return
+        if parsed.path.startswith("/api/"):
+            status, message = control(parsed.path.removeprefix("/api/"))
             self.send_json({"message": message}, status)
             return
         self.send_error(HTTPStatus.NOT_FOUND)

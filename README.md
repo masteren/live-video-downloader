@@ -40,6 +40,10 @@ The local dashboard runs on port 8080:
 http://RASPBERRY_PI_IP:8080
 ```
 
+The dashboard shows recorder status, network speed, system load, stream settings,
+folder-based file browsing, and recent system logs. Stream URLs can be added,
+edited, removed, and checked from the page.
+
 Downloaded files go into a folder named by uploader/channel under `直播下载`.
 Already downloaded videos are tracked in `downloaded.txt`.
 Live recordings are split into 30-minute parts automatically.
