@@ -1,0 +1,8 @@
+# Put one live/video/channel URL per line.
+# Lines starting with # are ignored.
+#
+# Examples:
+# https://www.youtube.com/watch?v=LIVE_VIDEO_ID
+# https://www.youtube.com/@CHANNEL_NAME/live
+
+https://www.twitch.tv/god_lita

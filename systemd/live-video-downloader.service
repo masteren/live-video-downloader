@@ -1,0 +1,9 @@
+[Unit]
+Description=Download configured live videos to Elements SE
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/masteren/projects/live-video-downloader
+ExecStart=/home/masteren/projects/live-video-downloader/run_once.sh
