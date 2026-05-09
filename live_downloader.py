@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -23,12 +26,151 @@ CLEAN_ARCHIVE_FILE = PROJECT_DIR / "cleaned-parts.txt"
 LOG_DIR = PROJECT_DIR / "logs"
 SEGMENT_FINISHED = 124
 PART_TIME_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}) (?P<hour>\d{2})_(?P<minute>\d{2})")
+BILIBILI_API_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://live.bilibili.com/",
+}
+BILIBILI_QUALITIES = [30000, 20000, 25000, 15000, 10000, 400, 250, 150, 80]
+BILIBILI_FORMAT_PRIORITY = [
+    ("http_stream", "flv", "avc"),
+    ("http_hls", "ts", "avc"),
+    ("http_hls", "fmp4", "avc"),
+    ("http_stream", "flv", "hevc"),
+    ("http_hls", "ts", "hevc"),
+    ("http_hls", "fmp4", "hevc"),
+]
 
 
 def is_bilibili_live_url(url: str) -> bool:
     parsed = urlparse(url)
     host = parsed.netloc.lower()
     return host == "live.bilibili.com" or host.endswith(".live.bilibili.com")
+
+
+def http_json(url: str) -> dict[str, object]:
+    request = urllib.request.Request(url, headers=BILIBILI_API_HEADERS)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def bilibili_room_id(url: str) -> int:
+    parsed = urlparse(url)
+    path_room = parsed.path.strip("/").split("/")[0]
+    query_room = parse_qs(parsed.query).get("room_id", [""])[0]
+    room = path_room or query_room
+    if not room.isdigit():
+        raise RuntimeError("Bilibili live URL must contain a numeric room id")
+    return int(room)
+
+
+def bilibili_real_room_id(room_id: int) -> int:
+    data = http_json(f"https://api.live.bilibili.com/room/v1/Room/room_init?id={room_id}")
+    if data.get("code") != 0:
+        raise RuntimeError(f"Bilibili room lookup failed: {data.get('message')}")
+    room_data = data.get("data") or {}
+    if not isinstance(room_data, dict):
+        raise RuntimeError("Bilibili room lookup returned invalid data")
+    if room_data.get("live_status") != 1:
+        raise RuntimeError("Bilibili room is not currently live")
+    if room_data.get("encrypted"):
+        raise RuntimeError("Bilibili room is encrypted or requires access")
+    return int(room_data.get("room_id") or room_id)
+
+
+def bilibili_room_info(room_id: int) -> dict[str, str]:
+    data = http_json(f"https://api.live.bilibili.com/room/v1/Room/get_info?id={room_id}")
+    if data.get("code") != 0:
+        raise RuntimeError(f"Bilibili room info failed: {data.get('message')}")
+    room_info = data.get("data") if isinstance(data.get("data"), dict) else {}
+    uid = room_info.get("uid")
+    owner = f"bilibili_{room_id}"
+    if uid:
+        master = http_json(f"https://api.live.bilibili.com/live_user/v1/Master/info?uid={uid}")
+        if master.get("code") == 0 and isinstance(master.get("data"), dict):
+            master_info = master["data"].get("info")
+            if isinstance(master_info, dict):
+                owner = str(master_info.get("uname") or owner)
+    return {
+        "owner": owner,
+        "title": str(room_info.get("title") or f"room_{room_id}"),
+    }
+
+
+def safe_name(value: str, fallback: str) -> str:
+    cleaned = re.sub(r"[\\/:*?\"<>|\r\n]+", "_", value).strip(" ._")
+    return cleaned[:80] or fallback
+
+
+def bilibili_play_info(room_id: int, quality: int) -> dict[str, object]:
+    query = (
+        "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
+        f"?room_id={room_id}&protocol=0,1&format=0,1,2&codec=0,1&qn={quality}"
+        "&platform=web&ptype=8&dolby=5&panorama=1"
+    )
+    data = http_json(query)
+    if data.get("code") != 0:
+        raise RuntimeError(f"Bilibili play info failed: {data.get('message')}")
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        raise RuntimeError("Bilibili play info returned invalid data")
+    return payload
+
+
+def choose_bilibili_stream(room_id: int) -> tuple[str, str]:
+    last_error: Exception | None = None
+    for quality in BILIBILI_QUALITIES:
+        try:
+            data = bilibili_play_info(room_id, quality)
+            streams = (
+                data.get("playurl_info", {})
+                .get("playurl", {})
+                .get("stream", [])
+            )
+            if not isinstance(streams, list):
+                continue
+            for protocol_name, format_name, codec_name in BILIBILI_FORMAT_PRIORITY:
+                protocol = next(
+                    (
+                        item
+                        for item in streams
+                        if isinstance(item, dict) and item.get("protocol_name") == protocol_name
+                    ),
+                    None,
+                )
+                formats = protocol.get("format", []) if isinstance(protocol, dict) else []
+                fmt = next(
+                    (
+                        item
+                        for item in formats
+                        if isinstance(item, dict) and item.get("format_name") == format_name
+                    ),
+                    None,
+                )
+                codecs = fmt.get("codec", []) if isinstance(fmt, dict) else []
+                codec = next(
+                    (
+                        item
+                        for item in codecs
+                        if isinstance(item, dict) and item.get("codec_name") == codec_name
+                    ),
+                    None,
+                )
+                url_info = codec.get("url_info", []) if isinstance(codec, dict) else []
+                if not codec or not url_info:
+                    continue
+                source = url_info[0]
+                stream_url = str(source.get("host", "")) + str(codec.get("base_url", "")) + str(
+                    source.get("extra", "")
+                )
+                current_qn = codec.get("current_qn") or quality
+                desc = f"{format_name}/{codec_name}/qn{current_qn}"
+                return stream_url, desc
+        except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+            last_error = exc
+    raise RuntimeError(f"No usable Bilibili stream found: {last_error}")
 
 
 def read_streams(path: Path) -> list[str]:
@@ -200,7 +342,82 @@ def run_command(command: list[str], segment_seconds: int) -> int:
         return SEGMENT_FINISHED
 
 
+def build_bilibili_ffmpeg_command(
+    stream_url: str,
+    clean_dir: Path,
+    room_id: int,
+    segment_seconds: int,
+) -> list[str]:
+    output_path = clean_dir / f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_bilibili_{room_id}.mp4"
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-user_agent",
+        BILIBILI_API_HEADERS["User-Agent"],
+        "-headers",
+        f"Referer: {BILIBILI_API_HEADERS['Referer']}\r\n",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "3",
+        "-i",
+        stream_url,
+        "-t",
+        str(segment_seconds),
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+
+
+def record_bilibili_stream(url: str, output_dir: Path, wait_minutes: int, segment_seconds: int) -> int:
+    room_id = bilibili_room_id(url)
+    deadline = time.monotonic() + wait_minutes * 60
+    recorded_any = False
+    while True:
+        try:
+            real_room_id = bilibili_real_room_id(room_id)
+            info = bilibili_room_info(real_room_id)
+            stream_url, stream_desc = choose_bilibili_stream(real_room_id)
+            owner = safe_name(info["owner"], f"bilibili_{real_room_id}")
+            clean_dir = output_dir / "视频" / owner
+            clean_dir.mkdir(parents=True, exist_ok=True)
+            print(
+                f"Bilibili live: room={real_room_id} owner={owner} stream={stream_desc}",
+                flush=True,
+            )
+            result = run_command(
+                build_bilibili_ffmpeg_command(stream_url, clean_dir, real_room_id, segment_seconds),
+                segment_seconds + 90,
+            )
+            if result in {0, SEGMENT_FINISHED}:
+                recorded_any = True
+                print("Starting the next Bilibili segment...", flush=True)
+                time.sleep(5)
+                continue
+            return result
+        except RuntimeError as exc:
+            message = str(exc)
+            if "not currently live" in message and recorded_any:
+                print("Bilibili live ended.", flush=True)
+                return 0
+            if "not currently live" not in message or time.monotonic() >= deadline:
+                print(message, file=sys.stderr)
+                return 1
+            print(f"Bilibili room is not live; waiting 30 seconds: {url}", flush=True)
+            time.sleep(30)
+
+
 def record_stream(url: str, output_dir: Path, wait_minutes: int, segment_seconds: int) -> int:
+    if is_bilibili_live_url(url):
+        return record_bilibili_stream(url, output_dir, wait_minutes, segment_seconds)
+
     slug = stream_slug(url)
     finalize_finished_parts(output_dir, slug)
 

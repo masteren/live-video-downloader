@@ -15,6 +15,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from live_downloader import (
+    bilibili_real_room_id,
+    bilibili_room_id,
+    bilibili_room_info,
+    choose_bilibili_stream,
+    is_bilibili_live_url,
+)
+
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DOWNLOAD_DIR = Path("/media/masteren/Elements SE/直播下载")
@@ -80,6 +88,32 @@ def validate_stream(url: str) -> dict[str, object]:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return {"ok": False, "reason": "格式错误", "message": "链接需要以 http:// 或 https:// 开头"}
+
+    if is_bilibili_live_url(url):
+        try:
+            room_id = bilibili_room_id(url)
+            real_room_id = bilibili_real_room_id(room_id)
+            info = bilibili_room_info(real_room_id)
+            _, stream_desc = choose_bilibili_stream(real_room_id)
+            return {
+                "ok": True,
+                "reason": "可用",
+                "message": (
+                    f"B站直播间 {real_room_id} 正在直播，主播 {info['owner']}，"
+                    f"可用流 {stream_desc}"
+                ),
+            }
+        except RuntimeError as exc:
+            message = str(exc)
+            if "numeric room id" in message:
+                return {"ok": False, "reason": "格式错误", "message": "B站链接里没有数字直播间号"}
+            if "not currently live" in message:
+                return {"ok": False, "reason": "未开播", "message": "B站直播间有效，但当前没有直播"}
+            if "encrypted" in message or "requires access" in message:
+                return {"ok": False, "reason": "需要权限", "message": "这个 B站直播间可能需要权限或被加密"}
+            if "No usable Bilibili stream" in message:
+                return {"ok": False, "reason": "无可用流", "message": "B站返回了直播状态，但没有可录制的视频流"}
+            return {"ok": False, "reason": "检测失败", "message": message[-300:]}
 
     command = [
         sys.executable,
