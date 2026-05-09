@@ -4,6 +4,7 @@ __pycache__/
 
 logs/
 downloaded.txt
+cleaned-parts.txt
 
 *.part
 *.mp4

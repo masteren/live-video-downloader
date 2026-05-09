@@ -32,6 +32,15 @@ systemctl --user status live-video-downloader.timer
 journalctl --user -u live-video-downloader.service -n 100
 ```
 
+## Dashboard
+
+The local dashboard runs on port 8080:
+
+```text
+http://RASPBERRY_PI_IP:8080
+```
+
 Downloaded files go into a folder named by uploader/channel under `直播下载`.
 Already downloaded videos are tracked in `downloaded.txt`.
 Live recordings are split into 30-minute parts automatically.
+Clean `.mp4` copies are written to `直播下载/成品`; original `.part` files are kept.

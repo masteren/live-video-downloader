@@ -1,0 +1,14 @@
+[Unit]
+Description=Live video downloader dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/masteren/projects/live-video-downloader
+ExecStart=/home/masteren/projects/live-video-downloader/.venv/bin/python /home/masteren/projects/live-video-downloader/web_dashboard.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
