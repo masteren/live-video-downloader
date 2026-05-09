@@ -74,7 +74,11 @@ def write_streams(streams: list[str]) -> None:
 def validate_stream(url: str) -> dict[str, object]:
     url = url.strip()
     if not url:
-        return {"ok": False, "message": "URL is empty"}
+        return {"ok": False, "reason": "空链接", "message": "请输入直播间或视频链接"}
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return {"ok": False, "reason": "格式错误", "message": "链接需要以 http:// 或 https:// 开头"}
 
     try:
         result = subprocess.run(
@@ -94,7 +98,7 @@ def validate_stream(url: str) -> dict[str, object]:
             timeout=25,
         )
     except subprocess.TimeoutExpired:
-        return {"ok": False, "message": "Validation timed out"}
+        return {"ok": False, "reason": "检测超时", "message": "平台响应太慢，稍后再试"}
 
     combined = "\n".join([result.stdout.strip(), result.stderr.strip()]).strip()
     output = combined.splitlines()
@@ -104,7 +108,35 @@ def validate_stream(url: str) -> dict[str, object]:
         if "ERROR:" in line or "WARNING:" in line or "not currently live" in line
     ]
     message = (important or output or ["OK"])[-1]
-    return {"ok": result.returncode == 0, "message": message[-500:]}
+    if result.returncode == 0:
+        return {"ok": True, "reason": "可用", "message": "链接可解析，当前可以下载或等待直播"}
+
+    lower_output = combined.lower()
+    if "not currently live" in lower_output or "is not live" in lower_output:
+        reason = "未开播"
+        user_message = "链接有效，但主播当前没有直播"
+    elif "does not exist" in lower_output or "not found" in lower_output or "404" in lower_output:
+        reason = "频道不存在"
+        user_message = "平台返回频道不存在，可能是链接写错或频道已改名"
+    elif "unsupported url" in lower_output or "unsupported site" in lower_output:
+        reason = "平台不支持"
+        user_message = "yt-dlp 暂不支持这个链接或平台"
+    elif "login" in lower_output or "private" in lower_output or "subscriber" in lower_output:
+        reason = "需要权限"
+        user_message = "可能需要登录、订阅或额外权限才能访问"
+    elif (
+        "timed out" in lower_output
+        or "connection" in lower_output
+        or "network" in lower_output
+        or "temporary failure" in lower_output
+        or "unable to download" in lower_output
+    ):
+        reason = "网络问题"
+        user_message = "网络连接或平台请求失败，稍后再试"
+    else:
+        reason = "检测失败"
+        user_message = "yt-dlp 无法解析这个链接"
+    return {"ok": False, "reason": reason, "message": user_message, "detail": message[-500:]}
 
 
 def process_lines() -> list[str]:
@@ -427,7 +459,7 @@ HTML = """<!doctype html>
     function renderStreams(streams) {
       document.getElementById('streams').innerHTML = streams.map((url, index) => {
         const result = streamValidation[url];
-        const resultHtml = result ? `<span class="${result.ok ? 'ok' : 'no'}">${result.ok ? '可用' : '不可用'}</span><div class="sub">${escapeHtml(result.message)}</div>` : '<span class="sub">未检测</span>';
+        const resultHtml = result ? `<span class="${result.ok ? 'ok' : 'no'}">${escapeHtml(result.reason || (result.ok ? '可用' : '不可用'))}</span><div class="sub">${escapeHtml(result.message)}</div>${result.detail ? `<div class="sub">${escapeHtml(result.detail)}</div>` : ''}` : '<span class="sub">未检测</span>';
         return `<tr>
           <td><input class="url" id="stream-${index}" value="${escapeHtml(url)}"></td>
           <td>${resultHtml}</td>
@@ -465,7 +497,7 @@ HTML = """<!doctype html>
     async function validateUrl(url) {
       document.getElementById('stream-message').textContent = '检测中...';
       const result = await api('/api/validate', {method: 'POST', body: JSON.stringify({url})});
-      document.getElementById('stream-message').textContent = result.ok ? '检测结果：可用' : '检测结果：不可用';
+      document.getElementById('stream-message').textContent = result.ok ? '检测结果：可用' : `检测结果：${result.reason} - ${result.message}`;
       document.getElementById('stream-message').className = `message ${result.ok ? 'ok' : 'no'}`;
       streamValidation[url] = result;
       await refresh();
@@ -492,7 +524,7 @@ HTML = """<!doctype html>
       const result = await validateUrl(url);
       await api('/api/streams', {method: 'POST', body: JSON.stringify({action: 'add', url})});
       document.getElementById('new-stream').value = '';
-      document.getElementById('stream-message').textContent = result.ok ? '已添加，检测结果：可用' : `已添加，检测结果：不可用（${result.message}）`;
+      document.getElementById('stream-message').textContent = result.ok ? '已添加，检测结果：可用' : `已添加，检测结果：${result.reason}（${result.message}）`;
       await refresh();
     });
     document.getElementById('refresh-logs').addEventListener('click', refreshLogs);
