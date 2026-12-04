@@ -1,5 +1,7 @@
 # Live Video Downloader
 
+**English** | [日本語](README.ja.md) | [中文](README.zh-CN.md)
+
 Automatically checks configured live/video URLs and downloads them to:
 
 ```text
