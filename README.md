@@ -7,11 +7,14 @@ Runs on a Raspberry Pi, checks live/video URLs in `streams.txt` and records them
 ## Setup
 
 ```bash
+git clone https://github.com/masteren/live-video-downloader.git /home/masteren/projects/live-video-downloader
+cd /home/masteren/projects/live-video-downloader
 bash ./install.sh
 bash ./run_once.sh                                   # run once manually
 systemctl --user status live-video-downloader.timer  # automatic runs
 ```
 
+- The systemd units expect this path; edit them if you clone elsewhere
 - One URL per line in `streams.txt` (`#` for comments)
 - Files go into `直播下载/<channel>/`; live recordings are split every 30 minutes
 - Downloaded videos are tracked in `downloaded.txt`
